@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -12,6 +13,7 @@ import { Palette } from './palette.js';
 import { LevelsShader } from './levels.js';
 
 let camera, scene, renderer, controls, gridHelper, transformControl;
+let viewerLights = []; // The viewer's own lights, as opposed to any in a loaded model
 let composer, levelsPass;
 // The post chain is only worth its cost when the levels actually change something
 let useComposer = false;
@@ -36,6 +38,13 @@ let palette;
 
 // Key under which viewer state is stored in the exported scene's extras
 const VIEWER_STATE_KEY = 'gltFpsViewer';
+
+// Decodes KHR_draco_mesh_compression. Shared by every load so that the decoder
+// and its workers are only set up once, and not until a Draco file turns up.
+// The path goes through the import map, so the decoder always matches the
+// version of three.js in use.
+const dracoLoader = new DRACOLoader();
+dracoLoader.setDecoderPath( import.meta.resolve( 'three/addons/libs/draco/gltf/' ) );
 
 // While a take is armed or running, render at the resolution the video is
 // actually encoded at instead of the display's full device pixel ratio. The
@@ -67,6 +76,8 @@ function init() {
     const dirLight = new THREE.DirectionalLight( 0xffffff, 3 );
     dirLight.position.set( 1, 1, 1 );
     scene.add( dirLight );
+
+    viewerLights = [ light, dirLight ];
 
     camera = new THREE.PerspectiveCamera( 75, window.innerWidth / window.innerHeight, 0.1, 1000 );
     camera.position.y = 2;
@@ -364,6 +375,7 @@ function init() {
             });
 
             const loader = new GLTFLoader(manager);
+            loader.setDRACOLoader(dracoLoader);
             const rootUrl = URL.createObjectURL(rootFile);
             objectURLs.push(rootUrl);
 
@@ -432,6 +444,12 @@ function init() {
                 console.error(error);
                 alert('Error loading model.');
                 objectURLs.forEach(url => URL.revokeObjectURL(url));
+
+                // DRACOLoader remembers a failed decoder download for good;
+                // forget it, so the next Draco file can try again.
+                if (dracoLoader.decoderPending) {
+                    dracoLoader.decoderPending.catch(() => { dracoLoader.decoderPending = null; });
+                }
             });
         }
     });
@@ -795,26 +813,30 @@ function exportScene() {
     // The player camera is part of the scene graph (PointerLockControls drives
     // it in place), so the exporter would emit it as a glTF camera node — and
     // since a loaded model keeps that node, a save -> load -> save cycle stacks
-    // up one camera per round trip. The pose travels in `extras` instead, so
-    // hide the camera and let the exporter's `onlyVisible` option skip it.
-    camera.visible = false;
-    const showCamera = () => { camera.visible = true; };
+    // up one camera per round trip. The pose travels in `extras` instead. The
+    // viewer's own lights stack up the same way, brightening the scene each
+    // time. Hide both and let the exporter's `onlyVisible` option skip them.
+    const viewerObjects = [ camera, ...viewerLights ];
+    viewerObjects.forEach( ( object ) => { object.visible = false; } );
 
     exporter.parse(
         scene,
         function ( gltf ) {
-            showCamera();
             const blob = new Blob( [ gltf ], { type: 'application/octet-stream' } );
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
             downloadBlob( blob, `scene_${timestamp}.glb` );
         },
         function ( error ) {
-            showCamera();
             console.error( 'An error happened during parsing', error );
             alert('Error exporting scene');
         },
         { binary: true }
     );
+
+    // The exporter walks the scene graph before parse() returns; only encoding
+    // textures and assembling the file is asynchronous. Showing the lights again
+    // here rather than in the callbacks means no frame is drawn without them.
+    viewerObjects.forEach( ( object ) => { object.visible = true; } );
 }
 
 function deleteSelectedNode() {
